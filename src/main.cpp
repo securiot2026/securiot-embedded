@@ -21,13 +21,9 @@
 #define CAMERA_PREVIEW_ONLY 0
 #endif
 
-// Frame size / quality for capture. VGA (640x480) keeps the multipart POST
-// small enough for a WiFi upload every cycle while still giving the Edge
-// API's YOLO pipeline enough resolution to detect a person reliably.
-#define CAPTURE_FRAME_SIZE FRAMESIZE_VGA
+// QVGA reduces sensor readout and Wi-Fi load for the direct MJPEG preview.
+#define CAPTURE_FRAME_SIZE FRAMESIZE_QVGA
 #define CAPTURE_JPEG_QUALITY 12
-#define CAPTURE_FRAME_WIDTH 640
-#define CAPTURE_FRAME_HEIGHT 480
 
 // Minimum time between capture/POST cycles. The real pace is set by the Edge
 // (YOLO plus ArcFace per frame), the POST is synchronous, so this only caps it.
@@ -128,11 +124,11 @@ String buildMultipartBody(const String &boundary, camera_fb_t *fb,
 
     outHead += "--" + boundary + "\r\n";
     outHead += "Content-Disposition: form-data; name=\"frame_width\"\r\n\r\n";
-    outHead += String(CAPTURE_FRAME_WIDTH) + "\r\n";
+    outHead += String(static_cast<unsigned>(fb->width)) + "\r\n";
 
     outHead += "--" + boundary + "\r\n";
     outHead += "Content-Disposition: form-data; name=\"frame_height\"\r\n\r\n";
-    outHead += String(CAPTURE_FRAME_HEIGHT) + "\r\n";
+    outHead += String(static_cast<unsigned>(fb->height)) + "\r\n";
 
     outHead += "--" + boundary + "\r\n";
     outHead += "Content-Disposition: form-data; name=\"frame\"; filename=\"frame.jpg\"\r\n";
@@ -285,6 +281,10 @@ void captureAndSendFrame() {
     offset += fb->len;
     memcpy(body + offset, tail.c_str(), tail.length());
 
+    // The POST owns a copy. Release the camera buffer now so the independent
+    // MJPEG task can capture while this request is waiting for inference.
+    esp_camera_fb_return(fb);
+
     HTTPClient http;
     http.setConnectTimeout(LINK_FRAMES_POST_CONNECT_TIMEOUT_MS);
     http.setTimeout(LINK_FRAMES_POST_RESPONSE_TIMEOUT_MS);
@@ -295,9 +295,6 @@ void captureAndSendFrame() {
 
     int httpCode = http.POST(body, totalLen);
 
-    // The framebuffer must stay valid for the whole request, only release it
-    // once the POST has completed.
-    esp_camera_fb_return(fb);
     free(body);
 
     if (httpCode == HTTP_CODE_OK) {
@@ -367,6 +364,7 @@ void setup() {
     g_deviceKey = provisioningGetDeviceKey();
     g_deviceId = provisioningGetDeviceId();
     g_zoneId = provisioningGetZoneId();
+    if (g_cameraReady) cameraStreamBegin(g_deviceKey.c_str());
     // Ids only, never the device key.
     Serial.printf("Identity: device_id=%s zone_id=%s\n", g_deviceId.c_str(), g_zoneId.c_str());
 #endif
@@ -412,6 +410,7 @@ void loop() {
             esp_camera_deinit();
             g_cameraReady = initCamera();
             Serial.println(g_cameraReady ? "Camera init recovered" : "Camera init failed again, will retry");
+            if (g_cameraReady) cameraStreamBegin(g_deviceKey.c_str());
         }
         delay(10);
         return;

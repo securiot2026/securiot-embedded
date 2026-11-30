@@ -12,8 +12,18 @@ httpd_handle_t streamServer = nullptr;
 std::atomic<uint32_t> streamFrames{0};
 std::atomic<uint32_t> streamFps100{0};
 std::atomic<bool> streamActive{false};
+String streamKey;
+constexpr uint32_t kPreviewPeriodUs = (1000000 + 29) / 30;
 
 esp_err_t stream(httpd_req_t *request) {
+    if (!streamKey.isEmpty()) {
+        char supplied[128] = {};
+        if (httpd_req_get_hdr_value_str(request, "X-Device-Key", supplied, sizeof(supplied)) != ESP_OK ||
+            streamKey != supplied) {
+            httpd_resp_set_status(request, "401 Unauthorized");
+            return httpd_resp_sendstr(request, "Unauthorized");
+        }
+    }
     esp_err_t result = httpd_resp_set_type(
         request, "multipart/x-mixed-replace;boundary=securiot-frame");
     if (result != ESP_OK) return result;
@@ -24,6 +34,7 @@ esp_err_t stream(httpd_req_t *request) {
     uint32_t windowFrames = 0;
 
     while (result == ESP_OK) {
+        const uint32_t frameStartUs = micros();
         camera_fb_t *frame = esp_camera_fb_get();
         if (!frame) {
             result = ESP_FAIL;
@@ -51,7 +62,14 @@ esp_err_t stream(httpd_req_t *request) {
                 windowStart = millis();
             }
         }
-        delay(1);
+        if (result == ESP_OK) {
+            const uint32_t elapsedUs = micros() - frameStartUs;
+            if (elapsedUs < kPreviewPeriodUs) {
+                delay((kPreviewPeriodUs - elapsedUs + 999) / 1000);
+            } else {
+                delay(1);
+            }
+        }
     }
     streamActive = false;
     streamFps100 = 0;
@@ -74,8 +92,8 @@ button{cursor:pointer}nav{display:flex;gap:12px;margin:20px 0;flex-wrap:wrap}
 </style>
 <main>
 <h1>SecurIoT / Camera preview</h1>
-<p>Continuous MJPEG video · 640 × 480 · No Edge uploads or servo control</p>
-<img id="camera" alt="Live view from the ESP32 camera" width="640" height="480">
+<p>Continuous MJPEG diagnostics · No Edge uploads or servo control</p>
+<img id="camera" alt="Live view from the ESP32 camera" width="320" height="240">
 <nav><button id="toggle" type="button">Pause preview</button><a href="/capture" target="_blank" rel="noopener">Open snapshot</a></nav>
 <p id="status" role="status">Connecting to camera…</p>
 <p>Trusted network only. Anyone on this network can access this preview.</p>
@@ -131,9 +149,10 @@ esp_err_t capture(httpd_req_t *request) {
 
 } // namespace
 
-void cameraPreviewBegin() {
-    // Keep the long-lived stream on a separate HTTP task so the viewer
-    // page and snapshot endpoint remain responsive on port 80.
+namespace {
+
+void startStreamServer() {
+    if (streamServer) return;
     WiFi.setSleep(false);
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = 81;
@@ -155,11 +174,26 @@ void cameraPreviewBegin() {
     if (result != ESP_OK) {
         Serial.printf("Camera stream start failed: 0x%x\n", result);
     }
+}
+
+} // namespace
+
+void cameraStreamBegin(const char *deviceKey) {
+    if (streamServer || !deviceKey || !*deviceKey ||
+        strlen(deviceKey) >= 128) return;
+    streamKey = deviceKey;
+    startStreamServer();
+}
+
+void cameraPreviewBegin() {
+    // Keep the long-lived stream on a separate HTTP task so the diagnostics
+    // page and snapshot endpoint remain responsive on port 80.
+    startStreamServer();
     httpd_config_t previewConfig = HTTPD_DEFAULT_CONFIG();
     previewConfig.ctrl_port += 1;
     previewConfig.max_open_sockets = 2;
     previewConfig.lru_purge_enable = true;
-    result = httpd_start(&previewServer, &previewConfig);
+    esp_err_t result = httpd_start(&previewServer, &previewConfig);
     if (result != ESP_OK) {
         Serial.printf("Camera viewer start failed: 0x%x\n", result);
         return;
