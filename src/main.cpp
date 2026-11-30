@@ -154,6 +154,10 @@ void handleFramesResponse(HTTPClient &http) {
     float tiltDelta = doc["tilt_delta"].isNull() ? NAN : doc["tilt_delta"].as<float>();
     const char *doorAction = doc["door_action"].isNull() ? nullptr : doc["door_action"].as<const char *>();
     bool alert = doc["alert"] | false;
+    if (doc["presence_alarm"] | false) {
+        triggerPresenceAlarm();
+        Serial.println("Presence alarm started (10 s)");
+    }
 
     Serial.print("pan_delta=");
     Serial.print(isnan(panDelta) ? "null" : String(panDelta));
@@ -171,9 +175,7 @@ void handleFramesResponse(HTTPClient &http) {
         triggerDoorLock();
     }
 
-    // Rule command (Web rule light/buzzer actions, D-03): applied BEFORE the
-    // alert/clear call so triggerLocalAlert()'s trailing re-apply restores the
-    // full composed state (rule effect, holds, alert) after the blocking beep.
+    // Compose rule light/buzzer effects before updating the generic alert.
     RuleCommand rule = parseRuleCommand(doc["rule_command"]);
     if (rule.present) {
         Serial.print("rule_command actuator=");
@@ -372,6 +374,7 @@ void setup() {
 
 void loop() {
     resetButtonPoll();
+    alertTick();
     remoteServicesPoll();
 
 #if !CAMERA_PREVIEW_ONLY
@@ -394,10 +397,6 @@ void loop() {
         resetButtonDelay(200);
         return;
     }
-
-    // Expire manual holds and rule effects (wrap-safe) and repaint the LED and
-    // buzzer if the composed state changed; cheap no-op when nothing changed.
-    alertTick();
 
 #if CAMERA_PREVIEW_ONLY
     // HTTP servers run on their own tasks; keep Wi-Fi recovery responsive.

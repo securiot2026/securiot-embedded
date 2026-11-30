@@ -19,8 +19,17 @@ const int kBuzzerPin = 2;
 const int kRgbLedPin = 4;
 const int kNumPixels = 1;
 
-const unsigned long kBuzzerPulseMs = 300;
-const unsigned int kBuzzerToneHz = 2000;
+struct BuzzerNote {
+    unsigned int hz;
+    uint32_t durationMs;
+};
+
+// Original arcade arpeggio; zero-frequency entries separate the notes.
+constexpr BuzzerNote kBuzzerMelody[] = {
+    {2093, 90}, {0, 25}, {2637, 90}, {0, 25}, {3136, 110},
+    {0, 35}, {2349, 90}, {0, 25}, {3520, 170},
+};
+constexpr uint32_t kAlertMelodyMs = 660;
 const unsigned int kBuzzerResolutionBits = 8;
 
 // Keeps current draw low on a 5V rail already shared with 3 servos, still
@@ -43,8 +52,22 @@ uint32_t g_buttonHeldMs = 0;
 // repaint the pixel or rewrite the buzzer tone.
 Rgb g_lastLed = {0, 0, 0};
 bool g_lastLedValid = false;
-bool g_lastBuzzer = false;
-bool g_lastBuzzerValid = false;
+bool g_buzzerRequested = false;
+uint32_t g_buzzerStartedMs = 0;
+unsigned int g_lastBuzzerHz = 0;
+Hold g_alertMelody;
+Hold g_presenceAlarm;
+constexpr uint32_t kPresenceAlarmMs = 10000;
+constexpr uint32_t kPresenceFlashMs = 500;
+constexpr uint32_t kPresenceMelodyPeriodMs = 800;
+
+unsigned int melodyFrequency(uint32_t elapsedMs) {
+    for (const auto &note : kBuzzerMelody) {
+        if (elapsedMs < note.durationMs) return note.hz;
+        elapsedMs -= note.durationMs;
+    }
+    return 0;
+}
 
 void paintPixel(const Rgb &c) {
     g_pixel.setPixelColor(0, g_pixel.Color(c.r, c.g, c.b));
@@ -63,17 +86,28 @@ void applyOutputs(uint32_t nowMs, bool force) {
     in.button = g_buttonPhase;
     in.heldMs = g_buttonHeldMs;
     in.composed = o.led;
-    const Rgb color = ledPatternColor(in, nowMs);
+    const bool presence = g_presenceAlarm.isActive(nowMs);
+    const uint32_t presenceElapsed = nowMs - g_presenceAlarm.startMs;
+    const Rgb color = presence && g_system == LED_SYSTEM_CONNECTED &&
+        g_buttonPhase == BUTTON_PHASE_IDLE
+        ? ((presenceElapsed / kPresenceFlashMs) % 2 == 0
+            ? Rgb{255, 0, 0} : Rgb{255, 255, 255})
+        : ledPatternColor(in, nowMs);
 
     if (force || !g_lastLedValid || color != g_lastLed) {
         paintPixel(color);
         g_lastLed = color;
         g_lastLedValid = true;
     }
-    if (force || !g_lastBuzzerValid || o.buzzer != g_lastBuzzer) {
-        ledcWriteTone(kBuzzerPin, o.buzzer ? kBuzzerToneHz : 0);
-        g_lastBuzzer = o.buzzer;
-        g_lastBuzzerValid = true;
+    const bool requested = o.buzzer || g_alertMelody.isActive(nowMs);
+    if (requested && !g_buzzerRequested) g_buzzerStartedMs = nowMs;
+    g_buzzerRequested = requested;
+    const unsigned int hz = presence
+        ? melodyFrequency(presenceElapsed % kPresenceMelodyPeriodMs)
+        : requested ? melodyFrequency(nowMs - g_buzzerStartedMs) : 0;
+    if (force || hz != g_lastBuzzerHz) {
+        ledcWriteTone(kBuzzerPin, hz);
+        g_lastBuzzerHz = hz;
     }
 }
 
@@ -85,21 +119,23 @@ void alertInit() {
 
     // The ESP32 Arduino core has no AVR-style tone()/noTone(), LEDC drives
     // the buzzer directly. Attached before the first applyOutputs() writes it.
-    ledcAttach(kBuzzerPin, kBuzzerToneHz, kBuzzerResolutionBits);
+    ledcAttach(kBuzzerPin, kBuzzerMelody[0].hz, kBuzzerResolutionBits);
     ledcWriteTone(kBuzzerPin, 0);
     indicateWifiConnecting();
 }
 
 void triggerLocalAlert() {
+    const uint32_t now = millis();
+    if (!g_state.alert && !g_alertMelody.isActive(now)) g_alertMelody.set(now, kAlertMelodyMs);
     g_state.alert = true;
-    applyOutputs(millis(), false);
+    applyOutputs(now, false);
+}
 
-    // Blocking confirmation beep. Afterwards the composed state is re-applied
-    // with force so a held manual buzzer or rule buzzer tone is restored (and
-    // an idle buzzer goes silent).
-    ledcWriteTone(kBuzzerPin, kBuzzerToneHz);
-    delay(kBuzzerPulseMs);
-    applyOutputs(millis(), true);
+void triggerPresenceAlarm() {
+    const uint32_t now = millis();
+    if (g_presenceAlarm.isActive(now)) return;
+    g_presenceAlarm.set(now, kPresenceAlarmMs);
+    applyOutputs(now, false);
 }
 
 void clearLocalAlert() {
