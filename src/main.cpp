@@ -21,13 +21,9 @@
 #define CAMERA_PREVIEW_ONLY 0
 #endif
 
-// Frame size / quality for capture. VGA (640x480) keeps the multipart POST
-// small enough for a WiFi upload every cycle while still giving the Edge
-// API's YOLO pipeline enough resolution to detect a person reliably.
-#define CAPTURE_FRAME_SIZE FRAMESIZE_VGA
+// QVGA reduces sensor readout and Wi-Fi load for the direct MJPEG preview.
+#define CAPTURE_FRAME_SIZE FRAMESIZE_QVGA
 #define CAPTURE_JPEG_QUALITY 12
-#define CAPTURE_FRAME_WIDTH 640
-#define CAPTURE_FRAME_HEIGHT 480
 
 // Minimum time between capture/POST cycles. The real pace is set by the Edge
 // (YOLO plus ArcFace per frame), the POST is synchronous, so this only caps it.
@@ -128,11 +124,11 @@ String buildMultipartBody(const String &boundary, camera_fb_t *fb,
 
     outHead += "--" + boundary + "\r\n";
     outHead += "Content-Disposition: form-data; name=\"frame_width\"\r\n\r\n";
-    outHead += String(CAPTURE_FRAME_WIDTH) + "\r\n";
+    outHead += String(static_cast<unsigned>(fb->width)) + "\r\n";
 
     outHead += "--" + boundary + "\r\n";
     outHead += "Content-Disposition: form-data; name=\"frame_height\"\r\n\r\n";
-    outHead += String(CAPTURE_FRAME_HEIGHT) + "\r\n";
+    outHead += String(static_cast<unsigned>(fb->height)) + "\r\n";
 
     outHead += "--" + boundary + "\r\n";
     outHead += "Content-Disposition: form-data; name=\"frame\"; filename=\"frame.jpg\"\r\n";
@@ -158,6 +154,10 @@ void handleFramesResponse(HTTPClient &http) {
     float tiltDelta = doc["tilt_delta"].isNull() ? NAN : doc["tilt_delta"].as<float>();
     const char *doorAction = doc["door_action"].isNull() ? nullptr : doc["door_action"].as<const char *>();
     bool alert = doc["alert"] | false;
+    if (doc["presence_alarm"] | false) {
+        triggerPresenceAlarm();
+        Serial.println("Presence alarm started (10 s)");
+    }
 
     Serial.print("pan_delta=");
     Serial.print(isnan(panDelta) ? "null" : String(panDelta));
@@ -175,9 +175,7 @@ void handleFramesResponse(HTTPClient &http) {
         triggerDoorLock();
     }
 
-    // Rule command (Web rule light/buzzer actions, D-03): applied BEFORE the
-    // alert/clear call so triggerLocalAlert()'s trailing re-apply restores the
-    // full composed state (rule effect, holds, alert) after the blocking beep.
+    // Compose rule light/buzzer effects before updating the generic alert.
     RuleCommand rule = parseRuleCommand(doc["rule_command"]);
     if (rule.present) {
         Serial.print("rule_command actuator=");
@@ -285,6 +283,10 @@ void captureAndSendFrame() {
     offset += fb->len;
     memcpy(body + offset, tail.c_str(), tail.length());
 
+    // The POST owns a copy. Release the camera buffer now so the independent
+    // MJPEG task can capture while this request is waiting for inference.
+    esp_camera_fb_return(fb);
+
     HTTPClient http;
     http.setConnectTimeout(LINK_FRAMES_POST_CONNECT_TIMEOUT_MS);
     http.setTimeout(LINK_FRAMES_POST_RESPONSE_TIMEOUT_MS);
@@ -295,9 +297,6 @@ void captureAndSendFrame() {
 
     int httpCode = http.POST(body, totalLen);
 
-    // The framebuffer must stay valid for the whole request, only release it
-    // once the POST has completed.
-    esp_camera_fb_return(fb);
     free(body);
 
     if (httpCode == HTTP_CODE_OK) {
@@ -367,6 +366,7 @@ void setup() {
     g_deviceKey = provisioningGetDeviceKey();
     g_deviceId = provisioningGetDeviceId();
     g_zoneId = provisioningGetZoneId();
+    if (g_cameraReady) cameraStreamBegin(g_deviceKey.c_str());
     // Ids only, never the device key.
     Serial.printf("Identity: device_id=%s zone_id=%s\n", g_deviceId.c_str(), g_zoneId.c_str());
 #endif
@@ -374,6 +374,7 @@ void setup() {
 
 void loop() {
     resetButtonPoll();
+    alertTick();
     remoteServicesPoll();
 
 #if !CAMERA_PREVIEW_ONLY
@@ -397,10 +398,6 @@ void loop() {
         return;
     }
 
-    // Expire manual holds and rule effects (wrap-safe) and repaint the LED and
-    // buzzer if the composed state changed; cheap no-op when nothing changed.
-    alertTick();
-
 #if CAMERA_PREVIEW_ONLY
     // HTTP servers run on their own tasks; keep Wi-Fi recovery responsive.
     delay(20);
@@ -412,6 +409,7 @@ void loop() {
             esp_camera_deinit();
             g_cameraReady = initCamera();
             Serial.println(g_cameraReady ? "Camera init recovered" : "Camera init failed again, will retry");
+            if (g_cameraReady) cameraStreamBegin(g_deviceKey.c_str());
         }
         delay(10);
         return;

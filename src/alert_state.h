@@ -9,7 +9,7 @@
 // Priority for the LED (highest first): manual light hold, rule light
 // effect, generic alert (red), idle (green). The buzzer is on while a manual
 // buzzer hold or a rule buzzer effect is active; the generic alert flag does
-// not hold the buzzer (the alert pulse is a blocking beep in local_alert.cpp).
+// not hold the buzzer (local_alert.cpp schedules a separate one-shot melody).
 
 #include <stddef.h>
 #include <stdint.h>

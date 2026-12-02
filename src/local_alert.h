@@ -33,6 +33,7 @@ void setManualLight(bool on, const char *colorName = nullptr, uint32_t ttlMs = 0
 // and independent of the LED; survives clearLocalAlert() and the blocking
 // alert pulse.
 void setManualBuzzer(bool on, uint32_t ttlMs = 0);
+void triggerPresenceAlarm();
 
 // Rule effects (Web rule actions delivered as rule_command, D-03): light
 // shows `colorName` (default red) and the buzzer sounds for a fixed 5 s, then
